@@ -66,3 +66,21 @@ print(f"TODO entries: {before} -> {len(records)}")
 for path in sorted(CHANGED):
     print(path, all_todos[path])
 subprocess.run(["git", "diff", "--", "README.md"], check=False)
+
+original_records = []
+for line in readme.splitlines():
+    m = ENTRY_RE.match(line.rstrip("\r"))
+    if m:
+        original_records.append((m.group("path"), int(m.group("line")), m.group("text").rstrip()))
+old_by_path = {}
+for path, line, text in original_records:
+    old_by_path.setdefault(path, []).append((line, text))
+for path in sorted(set(old_by_path) | set(all_todos)):
+    if path in CHANGED:
+        continue
+    old = old_by_path.get(path, [])
+    new = all_todos.get(path, [])
+    if old != new:
+        print("UNCHANGED BASELINE DIFF", path)
+        print("  README:", old)
+        print("  CODE  :", new)
