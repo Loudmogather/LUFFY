@@ -1,0 +1,152 @@
+name: Update TODO list
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update-todos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Update README TODOs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          README = ROOT / "README.md"
+          TITLE = "### 📝 Complete TODO List"
+          ENTRY_RE = re.compile(r"^- \[ \] \*\*(?P<path>.+):(?P<line>\d+)\*\* - (?P<text>.*)$")
+          TODO_RE = re.compile(r"^[ \t]*#[ \t]*TODO(?:[ \t]*:)?[ \t]*(?P<text>.*)$")
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def extract_todos(text):
+              result = []
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  match = TODO_RE.match(line)
+                  if match:
+                      result.append((lineno, match.group("text").rstrip()))
+              return result
+
+          def readme_records(text):
+              records = []
+              for line in text.splitlines():
+                  match = ENTRY_RE.match(line.rstrip("\r"))
+                  if match:
+                      records.append({
+                          "path": match.group("path"),
+                          "line": int(match.group("line")),
+                          "text": match.group("text"),
+                          "raw": line,
+                      })
+              return records
+
+          def format_entry(record, newline="\n"):
+              return f"- [ ] **{record['path']}:{record['line']}** - {record['text']}{newline}"
+
+          all_todos = {}
+          for path in ROOT.rglob("*.py"):
+              if ".git" in path.parts:
+                  continue
+              rel = path.relative_to(ROOT).as_posix()
+              try:
+                  all_todos[rel] = extract_todos(path.read_text(encoding="utf-8"))
+              except UnicodeDecodeError:
+                  pass
+          print(f"Scanned {len(all_todos)} Python files; found {sum(map(len, all_todos.values()))} TODO lines")
+
+          subprocess.run(["git", "fetch", "origin", "main:refs/remotes/origin/main"], check=True)
+          status_output = git("diff", "--name-status", "origin/main...HEAD")
+          affected = set()
+          for status_line in status_output.splitlines():
+              parts = status_line.split("\t")
+              if not parts:
+                  continue
+              status = parts[0]
+              if status.startswith(("R", "C")) and len(parts) >= 3:
+                  old_path, new_path = parts[1], parts[2]
+                  if old_path.endswith(".py"):
+                      affected.add(old_path)
+                  if new_path.endswith(".py"):
+                      affected.add(new_path)
+              elif len(parts) >= 2:
+                  path = parts[1]
+                  if path.endswith(".py"):
+                      affected.add(path)
+          print("Affected Python paths:", sorted(affected))
+
+          readme_bytes = README.read_bytes()
+          readme = readme_bytes.decode("utf-8")
+          baseline = readme_records(readme)
+          by_path = {}
+          for record in baseline:
+              by_path.setdefault(record["path"], []).append(record)
+
+          for path in sorted(affected):
+              if path in by_path:
+                  try:
+                      main_text = git("show", f"origin/main:{path}")
+                  except subprocess.CalledProcessError:
+                      continue
+                  main_todos = extract_todos(main_text)
+                  old_entries = [(r["line"], r["text"].rstrip()) for r in by_path[path]]
+                  if main_todos != old_entries:
+                      print(f"BASELINE MISMATCH for {path}")
+                      print("  main parsed:", main_todos)
+                      print("  README     :", old_entries)
+                      raise SystemExit(f"TODO parser does not match README baseline for {path}")
+                  print(f"Baseline verified for {path}: {len(main_todos)} entries")
+
+          new_records = [r for r in baseline if r["path"] not in affected]
+          for path in sorted(affected):
+              for lineno, text in all_todos.get(path, []):
+                  new_records.append({"path": path, "line": lineno, "text": text, "raw": None})
+
+          new_records.sort(key=lambda r: (r["path"], r["line"]))
+
+          title_pos = readme.index(TITLE)
+          title_end = readme.index("\n", title_pos) + 1
+          next_heading = re.search(r"(?m)^## ", readme[title_end:])
+          if next_heading:
+              section_end = title_end + next_heading.start()
+          else:
+              section_end = len(readme)
+          section = readme[title_end:section_end]
+          lines = section.splitlines(keepends=True)
+          item_indexes = [i for i, line in enumerate(lines) if ENTRY_RE.match(line.rstrip("\r\n"))]
+          if not item_indexes:
+              raise SystemExit("No TODO entries found in README section")
+          first_item, last_item = item_indexes[0], item_indexes[-1]
+          newline = "\r\n" if "\r\n" in section else "\n"
+          prefix = "".join(lines[:first_item])
+          suffix = "".join(lines[last_item + 1:])
+          entry_block = "".join(format_entry(r, newline) for r in new_records)
+          new_section = prefix + entry_block + suffix
+          new_readme = readme[:title_end] + new_section + readme[section_end:]
+
+          if new_readme != readme:
+              README.write_bytes(new_readme.encode("utf-8"))
+              print(f"README updated: {len(baseline)} -> {len(new_records)} entries")
+          else:
+              print("README already matches the extracted TODO list")
+
+          subprocess.run(["git", "diff", "--", "README.md"], check=False)
+          PY
+          if ! git diff --quiet -- README.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            git commit -m "Update README TODO list after dev implementation"
+            git push origin HEAD:dev
+          else
+            echo "No README changes to commit"
+          fi
